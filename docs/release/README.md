@@ -1,4 +1,4 @@
-# Dragonsreach Ballistae 1.0.0
+# Dragonsreach Ballistae 1.0.1
 
 Heavy siege ballistae for Whiterun Hold, built to fight dragons.
 
@@ -7,12 +7,12 @@ man yourself at the Western Watchtower, guard-crewed ballistae on the Whiterun w
 ballistae defending three camps of the hold.
 
 > **Game version — pick the main file that matches your game:**
-> * `DragonsreachBallistae-1.0.0-SE1.6.1170.zip` — Skyrim SE/AE **1.6.1170** with SKSE **2.2.6** or **2.2.8**. This is the build the
+> * `DragonsreachBallistae-1.0.1-SE1.6.1170.zip` — Skyrim SE/AE **1.6.1170** with SKSE **2.2.6** or **2.2.8**. This is the build the
 >   author plays and **the only one tested in game**.
-> * `DragonsreachBallistae-1.0.0-AE1.7.104-experimental.zip` — current Steam build **1.7.104** with SKSE **2.3.1**.
+> * `DragonsreachBallistae-1.0.1-AE1.7.104-experimental.zip` — current Steam build **1.7.104** with SKSE **2.3.1**.
 >   **Experimental: compiled and checked, but never tested in game.** Please report whether it works.
 >
-> * `DragonsreachBallistae-1.0.0-SE1.5.97-experimental.zip` — Skyrim SE **1.5.97** with SKSE **2.0.20**.
+> * `DragonsreachBallistae-1.0.1-SE1.5.97-experimental.zip` — Skyrim SE **1.5.97** with SKSE **2.0.20**.
 >   **Experimental: compiled and checked, but never tested in game.**
 >
 > The three files are identical except the SKSE plugin `AstraSight.dll`. Each DLL refuses to load on the other runtime.
@@ -27,8 +27,8 @@ ballistae defending three camps of the hold.
   while you are mounted. On dismount every change to the dragon is given back (its quest landing marker and flight).
 * **Whiterun wall towers.** Two ballistae on cantilevered platforms outside the walls, crewed by a guard who rides in
   a hanging basket. They shoot hostile creatures and actors fighting the guards. They follow the player with their
-  sights but fire at the player only while the town guards are fighting the player. You can take a tower ballista
-  over: the crew stands aside while you use it.
+  sights but fire at the player only while the town guards are fighting the player. These ballistae belong to their
+  crew: the player cannot man them.
 * **Whiterun gate post.** A third guard ballista above the main gate, same rules as the towers.
 * **Bandit camp ballistae.** White River Watch, Halted Stream Camp and Silent Moons Camp each have a ballista that
   shoots the player on sight while bandits of that camp are alive nearby. A cleared camp's ballista goes quiet.
@@ -61,8 +61,10 @@ DragonsreachBallistae_Outposts.esp
 
 ## Updating and uninstalling — read this
 
-* **Start a new game** when installing, and when coming from *Astra Asedio* (the previous name of this mod): the
-  plugins were renamed and ESL-flagged, so references in older saves do not carry over. Updating in the middle of a
+* **From 1.0.0 to 1.0.1** you can keep your save: only one script changed, no plugin, mesh or DLL. Dismount the
+  ballista and save before you update.
+* **Start a new game** when installing for the first time, and when coming from *Astra Asedio* (the previous name of this mod): the
+  plugins were renamed and ESL-flagged, so references in older saves do not carry over. Doing either in the middle of a
   playthrough can leave platforms missing or ballistae misbehaving.
 * **Do not uninstall mid-playthrough.** Scripts, persistent references and placed objects stay in the save. To remove
   the mod, load a save made before it was installed.

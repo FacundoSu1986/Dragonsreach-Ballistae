@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1
+
+Script-only update: `AstraAsedioActi` is the only file of the mod that changes. A 1.0.0 save can continue.
+
+### Fixed
+* The Western Watchtower ballista could ignore you after the game was closed and opened again. It stayed that way until
+  the new session had run for as long as the one before, or until you left the area and came back.
+* Activating the ballista while sneaking did nothing and blocked it for 24 seconds. It now mounts as usual.
+* The README said that you could take over a tower ballista. You cannot: they belong to their crew.
+
 ## 1.0.0 — Dragonsreach Ballistae
 
 First public release under the new name (formerly *Astra Asedio*, internal revisions up to v33).

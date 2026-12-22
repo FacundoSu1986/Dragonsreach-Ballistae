@@ -4,7 +4,7 @@ Weapon Property Launcher Auto
 Ammo Property ShotAmmo Auto
 Ammo Property SteelBolt Auto
 Sound Property ShotSound Auto
-GlobalVariable Property OcupadaGuardia Auto   ; v-guardia: 1 during session or demo
+GlobalVariable Property OcupadaGuardia Auto   ; v-guardia: 1 during a player session
 float Property FireSeconds = 0.2 Auto
 float Property ReleaseSeconds = 0.0666667 Auto
 float Property ResetSeconds = 0.8 Auto
@@ -41,7 +41,6 @@ float[] rootPosition
 float[] muzzlePosition
 Actor player
 bool operating = false
-float demoUntil = 0.0   ; v-guardia: activation blocked while the demo runs
 bool updating = false
 bool heldFire = true
 bool repeatFire = false
@@ -86,7 +85,9 @@ int settleFrames = 0
 float elapsed = 0.0
 float lastTick = 0.0
 float activateReadyAt = 0.0
-float activateBlockedUntil = 0.0
+; 1.0.1: when the last session ended, not a deadline. The save keeps this value, but the clock of
+; GetCurrentRealTime starts from zero with every game process: a saved deadline stayed ahead of it.
+float lastExitAt = 0.0
 ; v09: counts Attack releases. A press compares it across its own native calls, so a
 ; release handled while the press is suspended can never be overwritten by that press.
 int fireReleaseSerial = 0
@@ -213,25 +214,6 @@ Event OnUnload()
     EndSession()
 EndEvent
 
-; v-guardia: full guard cycle (winch, loading from the rack, aiming
-; and firing) baked as NiControllerSequence "GuardiaCiclo" inside
-; ballesta.nif by scripts/build_guardia.py. The player watches; the sequence
-; forces the state of every node it animates (including CTRL_GIRO_360 to heading 0).
-Function PlayGuardiaDemo()
-    if operating || endingSession
-        return
-    endif
-    Debug.Trace("AstraAsedio guard demo (GuardiaCiclo)")
-    if OcupadaGuardia
-        OcupadaGuardia.SetValue(1)
-        RegisterForSingleUpdate(26.0)
-    endif
-    bool demoStarted = PlayGamebryoAnimation("GuardiaCiclo", true)
-    if !demoStarted
-        Debug.Trace("AstraAsedio GUARDIA_CICLO_MISSING: the sequence is not in the NIF (run build_guardia.py)")
-    endif
-EndFunction
-
 Event OnActivate(ObjectReference akActionRef)
     int activationGeneration = generation
     int activationToken = token
@@ -247,16 +229,6 @@ Event OnActivate(ObjectReference akActionRef)
         RejectActivation("ACTOR_NOT_PLAYER: only the player can operate it.")
         return
     endif
-    ; v-guardia: while the demo runs, the guard owns the machine.
-    if Utility.GetCurrentRealTime() < demoUntil
-        return
-    endif
-    ; v-guardia: activating while SNEAKING = guard demo (full cycle, ~22 s).
-    if Game.GetPlayer().IsSneaking()
-        demoUntil = Utility.GetCurrentRealTime() + 24.0
-        PlayGuardiaDemo()
-        return
-    endif
     if endingSession
         return
     endif
@@ -270,7 +242,8 @@ Event OnActivate(ObjectReference akActionRef)
     if operating || endingSession || generation != activationGeneration || token != activationToken
         return
     endif
-    if activationTime < activateBlockedUntil
+    float sinceExit = activationTime - lastExitAt
+    if sinceExit >= 0.0 && sinceExit < 0.35
         return
     endif
     player = Game.GetPlayer()
@@ -1312,9 +1285,9 @@ Function ApplyAim()
 EndFunction
 
 Event OnUpdate()
-    ; v-guardia: the demo window (22 s) closes here; session
-    ; ticks are untouched (this branch never runs while operating is true).
-    if !operating && !endingSession && OcupadaGuardia && OcupadaGuardia.GetValue() == 1         && Utility.GetCurrentRealTime() >= demoUntil
+    ; 1.0.1: a 1.0.0 save can hold the flag raised by the removed guard demo.
+    ; Session ticks are untouched (this branch never runs while operating is true).
+    if !operating && !endingSession && OcupadaGuardia && OcupadaGuardia.GetValue() == 1
         OcupadaGuardia.SetValue(0)
     endif
     if updating || !operating
@@ -2064,7 +2037,7 @@ Function EndSession()
         needsReset = true
     endif
     operating = false
-    if OcupadaGuardia && Utility.GetCurrentRealTime() >= demoUntil
+    if OcupadaGuardia
         OcupadaGuardia.SetValue(0)
     endif
     cameraEntryPending = false
@@ -2092,7 +2065,7 @@ Function EndSession()
     if !CleanupCurrent(cleanupGeneration)
         return
     endif
-    activateBlockedUntil = exitTime + 0.35
+    lastExitAt = exitTime
     UnregisterForUpdate()
     if !CleanupCurrent(cleanupGeneration)
         return
