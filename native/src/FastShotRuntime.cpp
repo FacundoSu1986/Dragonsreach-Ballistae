@@ -1,5 +1,8 @@
 #include "Astra/FastShotRuntime.h"
+#include "Astra/GuardPolicy.h"
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <chrono>
 
 namespace Astra {
@@ -10,6 +13,51 @@ bool match(Ticket a,Ticket b){return a.epoch==b.epoch&&a.key==b.key;}
 Vec vector(RE::NiPoint3 p){return {p.x,p.y,p.z};}
 void transforms(RE::NiAVObject* o){if(!o)return;RE::NiUpdateData d{};d.flags=RE::NiUpdateData::Flag::kDirty;o->UpdateWorldData(&d);if(auto n=o->AsNode())for(auto&c:n->children)if(c)transforms(c.get());}
 struct EffectScope {EffectsBarrier& b;EffectScope(EffectsBarrier&x):b(x){b.enter();}~EffectScope(){b.leave();}};
+// v33.10: the v33.7 csDragon change (no ground attack, no perch) is gone: test 12:18 - Mirmulnir stayed airborne down to
+// no health and fell only after the dismount. Landing is now steered by AstraAsedioActi (SetForcedLandingMarker).
+double airborneTouched=0;
+// v33.9: written by the game thread (mountedAirborneTick), read by the HUD's EnemyHealth::Update. -1 = no bar of ours.
+RE::ActorHandle hudDragon;RE::FormID hudLogged=0;std::atomic<float> hudPercent{-1.f};std::mutex hudNameMutex;std::string hudName;bool hudShown=false;
+// v33.14: what the vanilla meter showed before the first frame we drove it (HUD thread only), given back on hide.
+RE::GFxValue savedAlpha,savedVisible;std::string savedName;bool savedNameValid=false;
+using EnemyHealthUpdate=void(*)(RE::HUDObject*);REL::Relocation<EnemyHealthUpdate> enemyHealthOriginal;
+void enemyHealthUpdate(RE::HUDObject* self){
+ enemyHealthOriginal(self);
+ // v33.9b (12:00 test: no bar): SetEnemyHealthPercent is only the GameDelegate callback name. hudmenu.swf binds it to
+ // HUDMovieBaseInstance.EnemyHealthMeter.SetPercent (Components.Meter, 0-100); EnemyHealth_mc is the clip the game fades.
+ float percent=hudPercent.load();RE::GFxValue meter,clip,brackets,text;
+ bool haveMeter=self->root.GetMember("EnemyHealthMeter",&meter)&&meter.IsObject();bool haveClip=self->root.GetMember("EnemyHealth_mc",&clip)&&clip.IsDisplayObject();
+ if(percent>=0){
+  if(!hudShown&&haveClip){clip.GetMember("_alpha",&savedAlpha);clip.GetMember("_visible",&savedVisible);RE::GFxValue b,t,old;
+   savedNameValid=clip.GetMember("BracketsInstance",&b)&&b.GetMember("RolloverNameInstance",&t)&&t.GetMember("text",&old)&&old.IsString();savedName=savedNameValid?old.GetString():"";}
+  if(haveMeter)meter.Invoke("SetPercent",std::array<RE::GFxValue,1>{RE::GFxValue(double(percent))});
+  bool haveName=false;
+  if(haveClip){clip.SetMember("_alpha",RE::GFxValue(100.));clip.SetMember("_visible",RE::GFxValue(true));
+   std::string name;{std::lock_guard lock(hudNameMutex);name=hudName;}
+   haveName=clip.GetMember("BracketsInstance",&brackets)&&brackets.GetMember("RolloverNameInstance",&text)&&text.SetText(name.c_str());}
+  if(!hudShown)spdlog::info("mounted health bar shown meter={} clip={} name={} percent={:.0f}",haveMeter,haveClip,haveName,percent);
+  hudShown=true;}
+ // v33.14: give the meter back exactly as the game left it (it was forced to _alpha 0, which could keep the vanilla
+ // enemy bar hidden after the dismount if the game only re-shows it on a target change).
+ else if(hudShown){
+  if(haveClip){if(savedAlpha.IsNumber())clip.SetMember("_alpha",savedAlpha);if(savedVisible.IsBool())clip.SetMember("_visible",savedVisible);
+   if(savedNameValid&&clip.GetMember("BracketsInstance",&brackets)&&brackets.GetMember("RolloverNameInstance",&text))text.SetText(savedName.c_str());}
+  hudShown=false;savedAlpha.SetUndefined();savedVisible.SetUndefined();savedNameValid=false;spdlog::info("mounted health bar hidden");}
+}
+
+}
+void installEnemyHealthBar(){REL::Relocation<std::uintptr_t> table(RE::VTABLE_EnemyHealth[0]);enemyHealthOriginal=table.write_vfunc(1,enemyHealthUpdate);}
+// v33.14: with two dragons the bar flipped every scan; it stays on the first one until that one is gone.
+void mountedAirborneKeep(RE::Actor* a){if(!a)return;auto current=hudDragon.get();if(current&&current.get()!=a&&!current->IsDead())return;airborneTouched=clockNow();hudDragon=a->GetHandle();}
+bool mountedDragonActive(){return hudDragon&&clockNow()-airborneTouched<1.5;}
+void mountedAirborneTick(){
+ if(!hudDragon)return;
+ auto d=hudDragon.get();auto values=d?d->AsActorValueOwner():nullptr;
+ float max=values?values->GetPermanentActorValue(RE::ActorValue::kHealth):0.f;
+ if(clockNow()-airborneTouched>=1.5||!d||d->IsDead()||max<=0){hudDragon={};hudLogged=0;hudPercent=-1.f;return;}
+ hudPercent=std::clamp(100.f*values->GetActorValue(RE::ActorValue::kHealth)/max,0.f,100.f);
+ if(hudLogged!=d->GetFormID()){hudLogged=d->GetFormID();{std::lock_guard lock(hudNameMutex);hudName=d->GetDisplayFullName();}
+  spdlog::info("mounted health bar dragon {:08X} name={} percent={:.0f}",hudLogged,hudName,hudPercent.load());}
 }
 bool FastShotRuntime::begin(Key k,double yaw,double pitch,FastConfig c){
  auto lock=effects_.lock();
@@ -117,14 +165,53 @@ RE::BSEventNotifyControl FastShotRuntime::ProcessEvent(RE::InputEvent* const* li
  }
  return RE::BSEventNotifyControl::kContinue;
 }
+// v33.4: who attacks the mounted player (GuardPolicy: mountedThreatCaptured/Kept). Game thread, inside tick().
+void FastShotRuntime::scanThreats(){
+ auto player=RE::PlayerCharacter::GetSingleton();auto process=RE::ProcessLists::GetSingleton();auto forms=RE::TESDataHandler::GetSingleton();
+ auto cell=player?player->GetParentCell():nullptr;if(!cell||!process||!forms)return;
+ auto world=cell->GetbhkWorld();Vec at=vector(player->GetPosition());auto dragon=forms->LookupForm<RE::BGSKeyword>(0x35D59,"Skyrim.esm");
+ auto live=[](RE::Actor* a){return a&&!a->IsDead()&&!a->IsDeleted()&&!a->IsDisabled()&&a->Get3D();};
+ auto same=[&](RE::Actor* a){auto c=a->GetParentCell();return c&&c->GetbhkWorld()==world;};
+ std::lock_guard lock(threatsMutex_);
+ if(!(threatsKey_==owner_.key)){threats_.clear();threatsKey_=owner_.key;}
+ std::erase_if(threats_,[&](RE::ActorHandle h){auto a=h.get();
+  bool keep=a&&mountedThreatKept(live(a.get()),a->IsHostileToActor(player),same(a.get()),length(vector(a->GetPosition())-at));
+  if(!keep)spdlog::info("mounted threat released actor={:08X} token={}",a?a->GetFormID():0,owner_.key.token);
+  else if(dragon&&a->GetRace()&&a->GetRace()->HasKeyword(dragon))mountedAirborneKeep(a.get());
+  return !keep;});
+ // v33.5: once a second, what each retained attacker is doing (its target, distance, combat) -- evidence for the next test.
+ if(clockNow()>=nextThreatLog_){nextThreatLog_=clockNow()+1.;
+  for(auto h:threats_)if(auto a=h.get()){auto t=a->GetActorRuntimeData().currentCombatTarget.get();
+   spdlog::info("mounted threat state actor={:08X} target={:08X} distance={:.0f} combat={} token={}",a->GetFormID(),t?t->GetFormID():0,length(vector(a->GetPosition())-at),a->IsInCombat(),owner_.key.token);}}
+ unsigned visited=0;
+ process->ForAllActors([&](RE::Actor* a){
+  if(++visited>4096)return RE::BSContainer::ForEachResult::kStop;
+  if(!a||a==player||std::any_of(threats_.begin(),threats_.end(),[&](RE::ActorHandle h){return h.get().get()==a;}))return RE::BSContainer::ForEachResult::kContinue;
+  auto target=a->GetActorRuntimeData().currentCombatTarget.get();auto race=a->GetRace();
+  bool isDragon=dragon&&race&&race->HasKeyword(dragon);
+  if(mountedThreatCaptured(live(a),a->IsPlayerTeammate(),a->IsHostileToActor(player),same(a),length(vector(a->GetPosition())-at),target.get()==player,isDragon&&a->IsInCombat())){
+   threats_.push_back(a->GetHandle());
+   spdlog::info("mounted threat captured actor={:08X} dragon={} targetsPlayer={} distance={:.0f} token={}",a->GetFormID(),isDragon,target.get()==player,length(vector(a->GetPosition())-at),owner_.key.token);}
+  return RE::BSContainer::ForEachResult::kContinue;});
+}
+RE::Actor* FastShotRuntime::mountedAttacker(Key k,int index){
+ std::lock_guard lock(threatsMutex_);
+ if(index<0||!(threatsKey_==k)||!k.token||size_t(index)>=threats_.size())return nullptr;
+ return threats_[size_t(index)].get().get();
+}
 void FastShotRuntime::tick(){
  auto lock=effects_.lock();if(!owner_||fence_.pending())return;
  if(!match(owner_,session_.ticket())){requestEnd();return;}
+ if(clockNow()>=nextThreatScan_){nextThreatScan_=clockNow()+MountedThreatPeriod;scanThreats();}
  constexpr std::array<double,3> flightSamples{.05,.25,.5};
  if(flightHandle_&&match(flightTicket_,owner_)&&!blocked()&&clockNow()-flightAt_>=flightSamples[flightStage_]){
   auto projectile=flightHandle_.get();double dt=clockNow()-flightAt_;
   if(projectile){auto& rt=projectile->GetProjectileRuntimeData();
+#if ASTRA_RUNTIME_AE17
+   spdlog::info("shot flight sample handle={} stage={} elapsed_ms={:.3f} distance={:.3f} velocity={:.3f} calculated_speed={:.3f} power={:.3f} speed_mult={:.3f} loaded3D={} flags={:08X} distance_moved={:.3f}",flightHandle_.native_handle(),flightStage_,dt*1000,length(vector(projectile->GetPosition())-flightOrigin_),length(vector(rt.linearVelocity)),projectile->GetSpeed(),rt.power,rt.speedMult,projectile->Get3D()!=nullptr,rt.flags.underlying(),rt.distanceMoved);
+#else
    spdlog::info("shot flight sample handle={} stage={} elapsed_ms={:.3f} distance={:.3f} velocity={:.3f} calculated_speed={:.3f} power={:.3f} speed_mult={:.3f} loaded3D={} flags={:08X} distance_moved={:.3f}",flightHandle_.native_handle(),flightStage_,dt*1000,length(vector(projectile->GetPosition())-flightOrigin_),length(vector(rt.linearVelocity)),projectile->GetSpeed(),rt.power,rt.speedMult,projectile->Get3D()!=nullptr,rt.flags,rt.distanceMoved);
+#endif
   }else spdlog::info("shot flight sample handle={} elapsed_ms={:.3f} unavailable (impact/unload)",flightHandle_.native_handle(),dt*1000);
   if(!projectile||++flightStage_>=int(flightSamples.size())){flightHandle_={};flightTicket_={};}
  }
@@ -185,7 +272,11 @@ void FastShotRuntime::tick(){
  RE::NiPointer<RE::NiAVObject> scene{effectGun->Get3D()};
  if(RE::NiPointer<RE::NiAVObject> bolt{scene->GetObjectByName("VIROTE_VISUAL")}){bolt->local.scale=0;transforms(bolt.get());}
  auto snd=RE::TESForm::LookupByID<RE::TESSound>(config_.sound);auto audio=RE::BSAudioManager::GetSingleton();RE::BSSoundHandle sound;
+#if ASTRA_RUNTIME_AE17
+ if(snd&&snd->descriptor&&audio&&audio->GetSoundHandle(sound,snd->descriptor)&&
+#else
  if(snd&&snd->descriptor&&audio&&audio->BuildSoundDataFromDescriptor(sound,snd->descriptor)&&
+#endif
     !fence_.pending()&&match(owner_,r.ticket)&&context(effectGun,effectSnapshot)){
  sound.SetPosition({float(s.muzzle.translation.x),float(s.muzzle.translation.y),float(s.muzzle.translation.z)});
  sound.SetObjectToFollow(scene.get());if(!sound.Play())spdlog::warn("shot sound failed seq={}",r.sequence);}

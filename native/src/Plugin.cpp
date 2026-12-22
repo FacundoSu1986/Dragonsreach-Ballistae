@@ -3,6 +3,7 @@
 #include <spdlog/sinks/basic_file_sink.h>
 #include "Astra/Core.h"
 #include "Astra/FastShotRuntime.h"
+#include "Astra/GuardRuntime.h"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,7 @@ namespace {
 using namespace Astra;
 Session session;
 FastShotRuntime fastShots(session);
+GuardRuntime guards;
 std::atomic_bool available{false};
 using UpdateFn = void (*)(RE::FirstPersonState*, RE::BSTSmartPointer<RE::TESCameraState>&);
 using RotationFn = void (*)(RE::FirstPersonState*, RE::NiQuaternion&);
@@ -93,6 +95,7 @@ void suspendSight(Ticket ticket,const std::string& reason){
  if(session.suspend(ticket)){diag.suspendedAt=seconds();diag.published.reset();diag.rootWatch.reset();diag.cameraWatch.reset();spdlog::info("sight suspended: {}",reason);}
 }
 
+constexpr double CameraDeviationLogUnits=25.;
 void recordRendered(RE::PlayerCamera* camera,RE::FirstPersonState* self){
  // Runs before this frame's composition: the nodes still hold last frame's final camera.
  if(!diag.published||!camera||!camera->cameraRoot)return;
@@ -105,7 +108,9 @@ void recordRendered(RE::PlayerCamera* camera,RE::FirstPersonState* self){
  Vec eye=self&&self->firstPersonCameraObj?from(self->firstPersonCameraObj->world.translate):Vec{NAN,NAN,NAN};
  double heading=player?deg(player->data.angle.z):NAN;
  auto report=[&](const char* what,const WatchEvent& e){
-  if(e.kind==WatchEvent::kNone)return;
+  // v33.14: a fast turn always trails the published camera by a few units for one frame (2-19 u, test 2026-10-17:
+  // 388 warnings in two minutes). The v09 failure this watch exists for was 140-178 u; log episodes from 25 u.
+  if(e.kind==WatchEvent::kNone||e.maxDeviation<CameraDeviationLogUnits)return;
   const char* kind=e.kind==WatchEvent::kStart?"start":e.kind==WatchEvent::kEnd?"end":"ongoing";
   spdlog::warn("camera deviation {} node={} dev={:.1f} max={:.1f} for={:.2f}s yaw={:.2f} pitch={:.2f} heading={:.2f} expected={} cameraRoot={} niCamera={} vanillaEye={} player={} state={} frames={} getters(eligible/vanilla)={}/{} post(writes/skips)={}/{}",
    kind,what,e.deviation,e.maxDeviation,e.seconds,diag.published->aim.yaw,diag.published->aim.pitch,heading,vec(expected),vec(rootPos),cam?vec(camPos):"none",vec(eye),vec(playerPos),
@@ -223,8 +228,16 @@ void update(RE::FirstPersonState* self,RE::BSTSmartPointer<RE::TESCameraState>& 
   if(!finite(output)||!rotationValid(output.rotation)){rejected="non-finite camera output";return {};}
   // Reconcile player logical look with the applied world direction. This prevents
   // local-Euler folding at a tilted root and discards overshoot before next input.
+#if ASTRA_RUNTIME_AE17
+  player->SetLooking(float(-std::asin(std::clamp(expected.z,-1.,1.))));
+#else
   player->SetRotationX(float(-std::asin(std::clamp(expected.z,-1.,1.))));
+#endif
+#if ASTRA_RUNTIME_AE17
+  player->SetHeading(float(rad(wrapDegrees(deg(std::atan2(expected.x,expected.y))))));
+#else
   player->SetRotationZ(float(rad(wrapDegrees(deg(std::atan2(expected.x,expected.y))))));
+#endif
   return {aim,output,true,reinterpret_cast<uintptr_t>(self),worldCamera,rootWorld,projectile,true};
  },true,reinterpret_cast<uintptr_t>(root));
  if(!session.ticket()){
@@ -287,22 +300,58 @@ int GetCameraState(RE::StaticFunctionTag*){
   if(current==camera->cameraStates[i].get())return static_cast<int>(i);
  return -1;
 }
-bool BeginSight(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,float yaw,float pitch){bool ok=available.load()&&fastShots.beginLegacy(key(gun,token),yaw,pitch);spdlog::info("sight begin token={} yaw={} pitch={} accepted={}",token,yaw,pitch,ok);return ok;}
+bool BeginSight(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,float yaw,float pitch){auto k=key(gun,token);bool ok=available.load()&&guards.admitPlayer(k.handle,[&]{return fastShots.beginLegacy(k,yaw,pitch);});spdlog::info("sight begin token={} yaw={} pitch={} accepted={}",token,yaw,pitch,ok);return ok;}
 bool IsSightReady(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){return available.load()&&session.ready(key(gun,token));}
 bool ValidateShot(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,float yaw,float pitch,float pivotHeight){return session.validateShot(key(gun,token),{yaw,pitch},pivotHeight);}
 std::vector<float> CaptureAim(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,bool freeze){auto k=key(gun,token);auto a=session.capture(k,freeze);if(a&&freeze)spdlog::info("shot freeze handle={} token={} yaw={} pitch={}",k.handle,token,a->yaw,a->pitch);return a?std::vector<float>{papyrusYaw(a->yaw),float(a->pitch)}:std::vector<float>{};}
 bool SetFrozen(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,bool frozen){auto k=key(gun,token);bool changed=session.freeze(k,frozen);if(changed)spdlog::info("shot frozen={} handle={} token={}",frozen,k.handle,token);return changed;}
 bool BeginFastSight(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,float yaw,float pitch,RE::TESObjectWEAP* weapon,RE::TESAmmo* ammo,RE::TESAmmo* cost,RE::TESSound* sound,std::vector<float> values,bool continuous){
- if(!available||!gun||!weapon||!ammo||!cost||values.size()!=12)return false;
+ if(!available||!gun||!weapon||!ammo||!cost||values.size()!=12||!guards.stationIdle(key(gun,token).handle))return false;
  FastConfig c;c.weapon=weapon->GetFormID();c.ammo=ammo->GetFormID();c.cost=cost->GetFormID();c.sound=sound?sound->GetFormID():0;
  c.timing={values[0],values[1],values[2],values[3],continuous};c.limits={values[4],values[5],values[6],values[7]};c.pivot=values[8];c.operatorHeight=values[9];c.operatorDistance=values[10];c.operatorTolerance=values[11];
- bool accepted=fastShots.begin(key(gun,token),yaw,pitch,c);spdlog::info("fast sight begin token={} accepted={} yaw_center={} yaw_half={} pitch_min={} pitch_max={}",token,accepted,c.limits.yawCenter,c.limits.yawHalf,c.limits.pitchMin,c.limits.pitchMax);return accepted;
+ auto k=key(gun,token);bool accepted=guards.admitPlayer(k.handle,[&]{return fastShots.begin(k,yaw,pitch,c);});spdlog::info("fast sight begin token={} accepted={} yaw_center={} yaw_half={} pitch_min={} pitch_max={}",token,accepted,c.limits.yawCenter,c.limits.yawHalf,c.limits.pitchMin,c.limits.pitchMax);return accepted;
 }
 bool IsFastSightReady(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){return fastShots.ready(key(gun,token));}
 bool IsEffectsQuiescent(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){return fastShots.quiescent(key(gun,token));}
-bool ResetIdleScene(RE::StaticFunctionTag*,RE::TESObjectREFR* gun){return available.load()&&gun&&fastShots.resetIdleScene(key(gun,0));}
+bool ResetIdleScene(RE::StaticFunctionTag*,RE::TESObjectREFR* gun){auto k=key(gun,0);return available.load()&&gun&&guards.admitPlayer(k.handle,[&]{return fastShots.resetIdleScene(k);});}
 int GetFireMode(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){return fastShots.mode(key(gun,token));}
+// v33.4: AstraAsedioActi.RetainMountedCombat walks this list and reasserts StartCombat on each actor.
+RE::Actor* GetMountedAttacker(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,int index){return fastShots.mountedAttacker(key(gun,token),index);}
+// v33.10: open ground in a player ballista's field of fire where a dragon fighting the mounted player is made to land
+// (AstraAsedioActi.SteerLanding). The user picked the watchtower one in game on 2026-10-17 (Atalaya 14000A00 is ~35 m away).
+// v33.12: decoy = where an invisible stand-in for the mounted player waits on open ground in the dragon's view (test
+// 13:20: from the same spot ~670 u below, the dragon saw and breathed at the dismounted player, never at the mounted
+// one: los=false). It is 20% of the way from the ballista to the landing point, on the LAND height (-5272.4) + 10.
+struct LandingPoint{float x,y,z;float decoyX,decoyY,decoyZ;};
+constexpr LandingPoint LandingPoints[]={{2904.75f,-16650.41f,-5406.81f,4313.38f,-15268.33f,-5262.4f}};
+RE::ObjectRefHandle landingMade[std::size(LandingPoints)];RE::ObjectRefHandle decoyMade[std::size(LandingPoints)];
+// v33.14: ref handles are per game session; a load or new game must not reuse one from the previous session.
+void forgetLanding(){for(auto& h:landingMade)h={};for(auto& h:decoyMade)h={};}
+int landingIndex(RE::TESObjectREFR* gun){
+ if(!gun)return -1;auto at=gun->GetPosition();
+ for(std::size_t i=0;i<std::size(LandingPoints);++i){float dx=at.x-LandingPoints[i].x,dy=at.y-LandingPoints[i].y;if(dx*dx+dy*dy<=6000.f*6000.f)return int(i);}
+ return -1;}
+RE::TESObjectREFR* GetLandingMarker(RE::StaticFunctionTag*,RE::TESObjectREFR* gun){
+ int i=landingIndex(gun);if(i<0)return nullptr;auto& l=LandingPoints[i];
+ if(auto made=landingMade[i].get();made&&!made->IsDisabled()&&!made->IsDeleted())return made.get();
+ auto marker=RE::TESForm::LookupByID<RE::TESBoundObject>(0x3B);auto ref=marker?gun->PlaceObjectAtMe(marker,true):nullptr;if(!ref)return nullptr;
+ ref->SetPosition(l.x,l.y,l.z);landingMade[i]=ref->GetHandle();
+ spdlog::info("landing marker {:08X} placed at {:.1f},{:.1f},{:.1f} for ballista {:08X}",ref->GetFormID(),l.x,l.y,l.z,gun->GetFormID());return ref.get();}
+// v33.12: the decoy is the AstraAsedio guard base (0x80F); AstraAsedioActi hides, restrains and removes it.
+RE::Actor* PlaceLandingDecoy(RE::StaticFunctionTag*,RE::TESObjectREFR* gun){
+ int i=landingIndex(gun);if(i<0)return nullptr;auto& l=LandingPoints[i];
+ if(auto made=decoyMade[i].get()){auto a=made->As<RE::Actor>();if(a&&!a->IsDead()&&!a->IsDisabled()&&!a->IsDeleted())return a;}
+ auto forms=RE::TESDataHandler::GetSingleton();auto base=forms?forms->LookupForm<RE::TESNPC>(0x80F,"DragonsreachBallistae.esp"):nullptr;
+ auto ref=base?gun->PlaceObjectAtMe(base,false):nullptr;auto a=ref?ref->As<RE::Actor>():nullptr;if(!a)return nullptr;
+ ref->SetPosition(l.decoyX,l.decoyY,l.decoyZ);decoyMade[i]=a->GetHandle();
+ spdlog::info("landing decoy {:08X} placed at {:.1f},{:.1f},{:.1f} for ballista {:08X}",a->GetFormID(),l.decoyX,l.decoyY,l.decoyZ,gun->GetFormID());return a;}
 bool EndSight(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){bool ended=fastShots.end(key(gun,token));spdlog::info("sight end request token={} quiescent={}",token,ended);return ended;}
+bool GuardAvailable(RE::StaticFunctionTag*){return available.load()&&guards.available();}
+int GuardAPIVersion(RE::StaticFunctionTag*){return 1;}
+bool BeginOperation(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,RE::Actor* actor,int token,RE::TESObjectWEAP* weapon,RE::TESAmmo* ammo,RE::TESSound* sound){return guards.begin(gun,actor,token,weapon,ammo,sound);}
+int GetGuardStatus(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){return guards.status(key(gun,token));}
+bool EndOperation(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token){return guards.end(key(gun,token));}
+bool NotifyCombat(RE::StaticFunctionTag*,RE::TESObjectREFR* gun,int token,RE::Actor* actor){return guards.notify(key(gun,token),actor);}
 class CaptureFunction final:public RE::NativeFunction<std::vector<float>(RE::StaticFunctionTag*,RE::TESObjectREFR*,int,bool)> {
  public:
  CaptureFunction():NativeFunction("CaptureAim","AstraSightNative",CaptureAim){}
@@ -318,6 +367,12 @@ class CaptureFunction final:public RE::NativeFunction<std::vector<float>(RE::Sta
  }
 };
 bool registerPapyrus(RE::BSScript::IVirtualMachine* vm){
+ vm->RegisterFunction("IsAvailable","AstraGuardNative",GuardAvailable,true);
+ vm->RegisterFunction("GetAPIVersion","AstraGuardNative",GuardAPIVersion,true);
+ vm->RegisterFunction("BeginOperation","AstraGuardNative",BeginOperation,false);
+ vm->RegisterFunction("GetStatus","AstraGuardNative",GetGuardStatus,true);
+ vm->RegisterFunction("EndOperation","AstraGuardNative",EndOperation,true);
+ vm->RegisterFunction("NotifyCombat","AstraGuardNative",NotifyCombat,false);
  // These functions read identity or transact with the mutex-protected session.
  // Scene writes still occur only in FirstPersonState::Update on the game thread.
  vm->RegisterFunction("IsAvailable","AstraSightNative",IsAvailable,true);
@@ -336,25 +391,48 @@ bool registerPapyrus(RE::BSScript::IVirtualMachine* vm){
  vm->SetCallableFromTasklets("AstraSightNative","CaptureAim",true);
  vm->RegisterFunction("SetFrozen","AstraSightNative",SetFrozen,true);
  vm->RegisterFunction("EndSight","AstraSightNative",EndSight,true);
+ vm->RegisterFunction("GetMountedAttacker","AstraSightNative",GetMountedAttacker,true);
+ vm->RegisterFunction("GetLandingMarker","AstraSightNative",GetLandingMarker);
+ vm->RegisterFunction("PlaceLandingDecoy","AstraSightNative",PlaceLandingDecoy);
  return true;
 }
-struct MenuEvents:RE::BSTEventSink<RE::MenuOpenCloseEvent>{RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* e,RE::BSTEventSource<RE::MenuOpenCloseEvent>*)override{fastShots.menu(e);session.rebase();if(e&&session.ticket())spdlog::info("menu {} {}",e->menuName.c_str(),e->opening?"open":"close");return RE::BSEventNotifyControl::kContinue;}} menus;
-void message(SKSE::MessagingInterface::Message* m){switch(m->type){case SKSE::MessagingInterface::kPreLoadGame:case SKSE::MessagingInterface::kPostLoadGame:case SKSE::MessagingInterface::kNewGame:if(session.ticket())spdlog::warn("sight dropped: load or new game");fastShots.invalidate();break;case SKSE::MessagingInterface::kInputLoaded:RE::BSInputDeviceManager::GetSingleton()->AddEventSink(&fastShots);break;case SKSE::MessagingInterface::kDataLoaded:RE::UI::GetSingleton()->AddEventSink(&menus);break;default:break;}}
-void revert(SKSE::SerializationInterface*){if(session.ticket())spdlog::warn("sight dropped: save revert");fastShots.invalidate();}
+struct MenuEvents:RE::BSTEventSink<RE::MenuOpenCloseEvent>{RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* e,RE::BSTEventSource<RE::MenuOpenCloseEvent>*)override{fastShots.menu(e);guards.menu(e);session.rebase();if(e&&session.ticket())spdlog::info("menu {} {}",e->menuName.c_str(),e->opening?"open":"close");return RE::BSEventNotifyControl::kContinue;}} menus;
+void message(SKSE::MessagingInterface::Message* m){switch(m->type){case SKSE::MessagingInterface::kPreLoadGame:case SKSE::MessagingInterface::kPostLoadGame:case SKSE::MessagingInterface::kNewGame:if(session.ticket())spdlog::warn("sight dropped: load or new game");fastShots.invalidate();guards.invalidate();forgetLanding();break;case SKSE::MessagingInterface::kInputLoaded:RE::BSInputDeviceManager::GetSingleton()->AddEventSink(&fastShots);break;case SKSE::MessagingInterface::kDataLoaded:RE::UI::GetSingleton()->AddEventSink(&menus);guards.install();break;default:break;}}
+void revert(SKSE::SerializationInterface*){if(session.ticket())spdlog::warn("sight dropped: save revert");fastShots.invalidate();guards.invalidate();forgetLanding();}
 }
 
-extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version=[](){SKSE::PluginVersionData v;v.PluginName("AstraSight");v.PluginVersion({3,5,4,0});v.AuthorName("Astra mounted sight");v.UsesAddressLibrary();v.UsesStructsPost629();v.CompatibleVersions({REL::Version{1,6,1170,0}});v.MinimumRequiredXSEVersion({2,2,8,0});return v;}();
-extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterface* skse,SKSE::PluginInfo* info){info->infoVersion=SKSE::PluginInfo::kVersion;info->name="AstraSight";info->version=0x03050040;return !skse->IsEditor()&&skse->RuntimeVersion()==REL::Version{1,6,1170,0};}
+#if ASTRA_RUNTIME_AE17
+// Skyrim AE 1.7.104 variant (alandtse CommonLibSSE-NG, GPL-3.0-or-later with exceptions). Address Library v13:
+// the fork marks the plugin Address-Library-v5 compatible by default; 1.7.104 is the only accepted runtime.
+constexpr REL::Version AstraRuntime{1,7,104,0};
+extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version=[](){SKSE::PluginVersionData v;v.PluginName("AstraSight");v.PluginVersion({3,6,3,0});v.AuthorName("Dragonsreach Ballistae");v.UsesAddressLibrary();v.UsesUpdatedStructs();v.CompatibleVersions({AstraRuntime});v.MinimumRequiredXSEVersion({2,3,1,0});return v;}();
+#elif ASTRA_RUNTIME_SE1597
+// Skyrim SE 1.5.97 variant (SKSE 2.0.20, Address Library v1), same MIT CommonLibSSE-NG commit, SE layouts.
+constexpr REL::Version AstraRuntime{1,5,97,0};
+#else
+constexpr REL::Version AstraRuntime{1,6,1170,0};
+extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version=[](){SKSE::PluginVersionData v;v.PluginName("AstraSight");v.PluginVersion({3,6,3,0});v.AuthorName("Astra mounted sight");v.UsesAddressLibrary();v.UsesStructsPost629();v.CompatibleVersions({REL::Version{1,6,1170,0}});v.MinimumRequiredXSEVersion({2,2,6,0});return v;}();
+#endif
+extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterface* skse,SKSE::PluginInfo* info){info->infoVersion=SKSE::PluginInfo::kVersion;info->name="AstraSight";info->version=0x03060030;return !skse->IsEditor()&&skse->RuntimeVersion()==AstraRuntime;}
 extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface* skse){
- if(skse->IsEditor()||skse->RuntimeVersion()!=REL::Version{1,6,1170,0})return false;
+ if(skse->IsEditor()||skse->RuntimeVersion()!=AstraRuntime)return false;
  SKSE::Init(skse);
+ guards.playerLeaseProbe([](uint32_t handle){auto owner=session.ticket();return owner&&owner.key.handle==handle||!fastShots.quiescent({handle,0});});
  auto log=SKSE::log::log_directory();if(log){*log/="AstraSight.log";auto logger=std::make_shared<spdlog::logger>("AstraSight",std::make_shared<spdlog::sinks::basic_file_sink_mt>(log->string(),true));spdlog::set_default_logger(logger);spdlog::flush_on(spdlog::level::info);}
- spdlog::info("AstraSight 3.5.4 API 4 runtime 1.6.1170, native input/launch, release 66.7ms, cycle 1s, per-session sectors; engine latency unmeasured");
+ spdlog::info("AstraSight 3.6.3 API 4 runtime 1.6.1170, native input/launch, release 66.7ms, cycle 1s, per-session sectors; v29.2 guards: hold clip grips, pose written on change, split idle re-request, supported pose before shot, active-world reset, unexpected-clip log, elevation + ballistic aim, hunted player as target, shot-refusal log, no telemetry gates; engine latency unmeasured");
+ // v33.14: the banner above is pinned by the v29/v30 release contracts; this line names the build actually installed.
+#if ASTRA_RUNTIME_AE17
+ spdlog::info("AstraSight variant: Skyrim 1.7.104 / SKSE 2.3.1 (experimental, built with GPL-3.0 CommonLibSSE-NG)");
+#elif ASTRA_RUNTIME_SE1597
+ spdlog::info("AstraSight variant: Skyrim SE 1.5.97 / SKSE 2.0.20 (experimental)");
+#endif
+ spdlog::info("AstraSight build v33.14: N posts (towers, gate, 3 bandit camps), mounted dragon fight (attacker retention, landing marker, ground decoy), vanilla enemy health bar while mounted");
  if(!SKSE::GetPapyrusInterface()->Register(registerPapyrus))return false;
  if(!SKSE::GetMessagingInterface()->RegisterListener(message))return false;
  SKSE::GetSerializationInterface()->SetUniqueID(0x41535452);SKSE::GetSerializationInterface()->SetRevertCallback(revert);
  REL::Relocation<std::uintptr_t> vtable(RE::VTABLE_FirstPersonState[0]);
  originalEnd=vtable.write_vfunc(2,cameraEnd);originalUpdate=vtable.write_vfunc(3,update);originalRotation=vtable.write_vfunc(4,rotation);originalTranslation=vtable.write_vfunc(5,translation);
  REL::Relocation<std::uintptr_t> cameraVtable(RE::VTABLE_PlayerCamera[0]);originalCameraUpdate=cameraVtable.write_vfunc(2,cameraUpdate);
+ Astra::installEnemyHealthBar();
  available=true;return true;
 }
