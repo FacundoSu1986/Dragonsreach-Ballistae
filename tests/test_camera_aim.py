@@ -35,6 +35,7 @@ class AimFixture:
         player = SimpleNamespace(
             GetAngleX=lambda: self.angle(0), GetAngleZ=lambda: self.angle(1),
             SetAngle=self.set_angle, IsDead=lambda: self.lease.dead,
+            IsSneaking=lambda: False,
             GetItemCount=lambda ammo: 10, GetCombatTarget=lambda: None,
         )
         self.vm.state.update(
@@ -63,6 +64,13 @@ class AimFixture:
         # CanOperate executes the source guard, with only scene-node natives stubbed.
         self.vm.state['AstraSightNative'].GetAPIVersion=lambda:4
         self.vm.state['AstraSightNative'].IsEffectsQuiescent=lambda *args:True
+        # v33.4: no actor attacked the mounted player unless a test says so.
+        self.attackers = []
+        self.vm.state['AstraSightNative'].GetMountedAttacker=lambda gun, token, index: self.attackers[index] if index < len(self.attackers) else None
+        self.landing_marker=None
+        self.vm.state['AstraSightNative'].GetLandingMarker=lambda gun: self.landing_marker
+        self.landing_decoy=None
+        self.vm.state['AstraSightNative'].PlaceLandingDecoy=lambda gun: self.landing_decoy
         self.vm.native.pop('CanOperate')
         self.vm.state['NetImmerse'].HasNode = lambda *args: True
 
@@ -477,16 +485,37 @@ class MountedCombatRetainContract(unittest.TestCase):
         actor.IsDead = lambda: actor.dead
         actor.GetActorValue = lambda name: actor.health
         actor.GetCombatState = lambda: actor.combat_state
+        actor.flying = False; actor.flying_ex = []; actor.landing = []
+        actor.IsFlying = lambda: actor.flying
+        actor.SetAllowFlyingEx = lambda allowed, crash, search: actor.flying_ex.append((allowed, crash, search))
+        actor.forced = None; actor.allowed_to_fly = True
+        actor.SetForcedLandingMarker = lambda marker: actor.landing.append(marker) or setattr(actor, 'forced', marker)
+        actor.ClearForcedLandingMarker = lambda: actor.landing.append(None) or setattr(actor, 'forced', None)
+        actor.GetForcedLandingMarker = lambda: actor.forced
+        actor.IsAllowedToFly = lambda: actor.allowed_to_fly
         return actor
+
+    @staticmethod
+    def refuse_player_combat(player):
+        """Skyrim refuses StartCombat on the player: 'Actor is the player, cannot start combat' (Papyrus.0.log
+        2026-10-17 17:10, two errors with a stack every 0.5 s while mounted). The fake records the call as an error."""
+        player.starts = []
+        player.StartCombat = lambda other: player.starts.append(other)
+
+    @staticmethod
+    def marker(name):
+        m = SimpleNamespace(name=name, calls=[])
+        m.Disable = lambda: m.calls.append('disable')
+        m.Delete = lambda: m.calls.append('delete')
+        return m
 
     def mount(self, dragon):
         fixture = AimFixture()
         player = fixture.vm.state['player']
         player.world = 'tamriel'
         player.combat = dragon
-        player.starts = []
+        self.refuse_player_combat(player)
         player.GetCombatTarget = lambda: player.combat
-        player.StartCombat = lambda other: player.starts.append(other) or setattr(player, 'combat', other)
         player.GetWorldSpace = lambda: player.world
         player.IsDead = lambda: False
         order = []
@@ -511,16 +540,146 @@ class MountedCombatRetainContract(unittest.TestCase):
         self.tick(fixture, 0.05)
         self.assertTrue(fixture.vm.state['operating'])
         self.assertEqual(dragon.starts, [player])
-        self.assertEqual(player.starts, [dragon])
-        dragon.starts.clear(); player.starts.clear()
+        self.assertEqual(player.starts, [], 'StartCombat is never called on the player (the engine refuses it)')
+        dragon.starts.clear()
         self.tick(fixture, 0.05)
         self.assertEqual(dragon.starts, [])
-        self.assertEqual(player.starts, [])
         dragon.combat = None
         player.combat = None
         self.tick(fixture, 1.0)
         self.assertEqual(dragon.starts, [player])
-        self.assertEqual(player.starts, [dragon])
+        self.assertEqual(player.starts, [])
+
+    def test_attackers_seen_by_the_dll_are_reasserted_even_without_an_entry_target(self):
+        """v33.4 (MQ104, 2026-10-16): the player mounted with no combat target of their own. Every attacker the DLL lists
+        that is not on the player is put back on the player (v33.5's invisible decoy froze Mirmulnir and was removed)."""
+        fixture = AimFixture()
+        player = fixture.vm.state['player']
+        player.world = 'tamriel'
+        player.combat = None
+        self.refuse_player_combat(player)
+        player.GetCombatTarget = lambda: player.combat
+        player.GetWorldSpace = lambda: player.world
+        player.IsDead = lambda: False
+        fixture.enter()
+        self.assertIsNone(fixture.vm.state['retainedCombatTarget'])
+        dragon = self.actor()
+        dragon.flying = True
+        wolf = self.actor()
+        wolf.combat = player                                   # already on the player: left alone
+        fixture.attackers = [dragon, wolf]
+        fixture.landing_marker = self.marker('landing')
+        quest_marker = self.marker('MQ104 DragonLandingMarker')
+        dragon.forced = quest_marker                             # MQ104 Fragment_25 sets its own on attack
+        self.tick(fixture, 0.05)
+        # v33.10: the flying attacker gets no search flights and lands on the ballista's marker; the wolf is untouched
+        self.assertEqual(dragon.flying_ex, [(True, True, False)])
+        self.assertEqual(dragon.landing, [fixture.landing_marker])
+        self.assertEqual(wolf.flying_ex, [])
+        self.assertEqual(dragon.starts, [player])
+        self.assertEqual(wolf.starts, [])
+        self.assertEqual(player.starts, [], 'StartCombat is never called on the player (the engine refuses it)')
+        dragon.starts.clear()
+        dragon.combat = None
+        self.tick(fixture, 0.2)                                # within the half second: nothing
+        self.assertEqual(dragon.starts, [])
+        self.tick(fixture, 0.4)
+        self.assertEqual(dragon.starts, [player])
+        dragon.dead = True
+        dragon.starts.clear(); dragon.combat = None
+        self.tick(fixture, 0.6)
+        self.assertEqual(dragon.starts, [], 'a dead attacker is not restarted')
+        self.assertEqual(dragon.flying_ex, [(True, True, False)], 'steered once per session')
+        fixture.vm.run('EndSession')
+        self.assertEqual(dragon.flying_ex[-1], (True, True, True))
+        # v33.14: the quest's own marker comes back (Clear erased it), and the DLL's marker is deleted with the fight
+        self.assertIs(dragon.landing[-1], quest_marker)
+        self.assertEqual(fixture.landing_marker.calls, ['disable', 'delete'])
+        self.assertEqual(player.starts, [])
+
+    def test_release_leaves_a_grounded_dragon_and_a_quest_marker_set_meanwhile_alone(self):
+        """v33.14: a quest that grounded the dragon (a trap) or gave it another landing marker while the player was
+        mounted keeps its state: the release only gives back what SteerLanding took."""
+        fixture = AimFixture()
+        player = fixture.vm.state['player']
+        player.world = 'tamriel'; player.combat = None
+        self.refuse_player_combat(player)
+        player.GetCombatTarget = lambda: player.combat
+        player.GetWorldSpace = lambda: player.world
+        player.IsDead = lambda: False
+        fixture.enter()
+        dragon = self.actor(); dragon.flying = True
+        fixture.attackers = [dragon]
+        fixture.landing_marker = self.marker('landing')
+        self.tick(fixture, 0.05)
+        self.assertEqual(dragon.flying_ex, [(True, True, False)])
+        scripted = self.marker('scripted')
+        dragon.forced = scripted                                 # the quest moved it meanwhile
+        dragon.allowed_to_fly = False                            # and grounded it
+        fixture.vm.run('EndSession')
+        self.assertIs(dragon.forced, scripted)
+        self.assertEqual(dragon.flying_ex, [(True, True, False)], 'a grounded dragon is not given its wings back')
+        self.assertEqual(fixture.landing_marker.calls, ['disable', 'delete'])
+
+    def test_other_ballistas_never_touch_the_landing_marker(self):
+        """v33.14: away from a picked landing point (GetLandingMarker None) the dragon's own marker is never cleared."""
+        fixture = AimFixture()
+        player = fixture.vm.state['player']
+        player.world = 'tamriel'; player.combat = None
+        self.refuse_player_combat(player)
+        player.GetCombatTarget = lambda: player.combat
+        player.GetWorldSpace = lambda: player.world
+        player.IsDead = lambda: False
+        fixture.enter()
+        dragon = self.actor(); dragon.flying = True
+        quest_marker = self.marker('quest')
+        dragon.forced = quest_marker
+        fixture.attackers = [dragon]
+        self.tick(fixture, 0.05)
+        fixture.vm.run('EndSession')
+        self.assertEqual(dragon.landing, [])
+        self.assertIs(dragon.forced, quest_marker)
+
+    def test_the_landing_dragon_fights_the_ground_decoy_and_gets_the_player_back_on_exit(self):
+        """v33.12 (MQ104, 2026-10-17 13:20): from the ground Mirmulnir never saw the mounted player. While mounted it is
+        kept on an invisible, restrained stand-in in front of the ballista; on exit the stand-in goes and the player is
+        its target again."""
+        fixture = AimFixture()
+        player = fixture.vm.state['player']
+        player.world = 'tamriel'; player.combat = None
+        self.refuse_player_combat(player)
+        player.GetCombatTarget = lambda: player.combat
+        player.GetWorldSpace = lambda: player.world
+        player.IsDead = lambda: False
+        fixture.enter()
+        dragon = self.actor(); dragon.flying = True; dragon.stops = []
+        dragon.StopCombat = lambda: dragon.stops.append(dragon.combat) or setattr(dragon, 'combat', None)
+        decoy = self.actor(); decoy.calls = []
+        decoy.SetAlpha = lambda alpha: decoy.calls.append(('alpha', alpha))
+        decoy.SetRestrained = lambda flag: decoy.calls.append(('restrained', flag))
+        decoy.SetActorValue = lambda name, value: decoy.calls.append((name, value))
+        decoy.SetGhost = lambda flag: decoy.calls.append(('ghost', flag))
+        decoy.SetCrimeFaction = lambda faction: decoy.calls.append(('crime', faction))
+        decoy.Disable = lambda: decoy.calls.append('disable')
+        decoy.Delete = lambda: decoy.calls.append('delete')
+        fixture.attackers = [dragon]
+        fixture.landing_decoy = decoy
+        self.tick(fixture, 0.05)
+        # v33.14: a copy of the tower guard near the line of fire: intangible (no bolt hits it) and no crime faction
+        self.assertEqual(decoy.calls[:5], [('alpha', 0.0), ('restrained', True), ('Health', 100000.0), ('ghost', True), ('crime', None)])
+        self.assertEqual(dragon.starts, [decoy], 'the dragon is put on the decoy, not on the unseen player')
+        self.assertEqual(len(dragon.stops), 1, 'out of combat first: StartCombat alone keeps the old target')
+        dragon.starts.clear(); dragon.combat = player
+        self.tick(fixture, 0.6)
+        self.assertEqual(dragon.starts, [], 'at most one switch every 3 s')
+        self.tick(fixture, 3.0)
+        self.assertEqual(dragon.starts, [decoy], 'switching back to the player is undone')
+        self.assertEqual(dragon.stops[-1], player)
+        dragon.starts.clear()
+        fixture.vm.run('EndSession')
+        self.assertEqual(decoy.calls[-2:], ['disable', 'delete'])
+        self.assertEqual(dragon.starts, [player])
+        self.assertEqual(player.starts, [])
 
     def test_stale_generation_dead_target_other_world_and_exit_do_not_restart_combat(self):
         dragon = self.actor()
