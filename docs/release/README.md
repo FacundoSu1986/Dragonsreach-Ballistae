@@ -6,16 +6,8 @@ Dragonsreach was raised to hold the dragon Numinex. This mod gives Whiterun Hold
 man yourself at the Western Watchtower, guard-crewed ballistae on the Whiterun walls and over the main gate, and bandit
 ballistae defending three camps of the hold.
 
-> **Game version — pick the main file that matches your game:**
-> * `DragonsreachBallistae-1.0.1-SE1.6.1170.zip` — Skyrim SE/AE **1.6.1170** with SKSE **2.2.6** or **2.2.8**. This is the build the
->   author plays and **the only one tested in game**.
-> * `DragonsreachBallistae-1.0.1-AE1.7.104-experimental.zip` — current Steam build **1.7.104** with SKSE **2.3.1**.
->   **Experimental: compiled and checked, but never tested in game.** Please report whether it works.
->
-> * `DragonsreachBallistae-1.0.1-SE1.5.97-experimental.zip` — Skyrim SE **1.5.97** with SKSE **2.0.20**.
->   **Experimental: compiled and checked, but never tested in game.**
->
-> The three files are identical except the SKSE plugin `AstraSight.dll`. Each DLL refuses to load on the other runtime.
+> **Game version:** Skyrim SE/AE **1.6.1170** (Steam) with SKSE **2.2.6** or **2.2.8**. Version 1.0.1 is made for this
+> runtime only, and the SKSE plugin `AstraSight.dll` refuses to load on any other.
 
 ## Features
 
@@ -36,11 +28,11 @@ ballistae defending three camps of the hold.
 
 ## Requirements
 
-* Skyrim Special Edition / Anniversary Edition, Steam, **runtime 1.5.97**, **1.6.1170** or **1.7.104** (matching main file). Other
-  runtimes, GOG, VR and Game Pass are not supported. Dawnguard is a master (included in SE/AE).
-* [SKSE64](https://skse.silverlock.org/) **2.0.20** for 1.5.97, **2.2.6** or **2.2.8** for 1.6.1170, or **2.3.1** for 1.7.104 — launch the game through SKSE.
-* [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444) version matching your
-  runtime (the 1.7.104 build needs the Address Library release for 1.7.104).
+* Skyrim Special Edition / Anniversary Edition, Steam, **runtime 1.6.1170**. Other runtimes, GOG, VR and Game Pass are
+  not supported. Dawnguard is a master (included in SE/AE).
+* [SKSE64](https://skse.silverlock.org/) **2.2.6** or **2.2.8** — launch the game through SKSE.
+* [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444) for runtime
+  1.6.1170.
 * [Open Animation Replacer](https://www.nexusmods.com/skyrimspecialedition/mods/92109) (the tested configuration).
 * [Microsoft Visual C++ 2015-2022 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
   (current version).
@@ -100,10 +92,6 @@ expected and does not mean an old version is installed.
 * CommonLibSSE-NG, spdlog, fmt and rapidcsv — their upstream authors; license texts are in `Licenses/`. The SKSE plugin
   is built against CommonLibSSE-NG from https://github.com/CharmedBaryon/CommonLibSSE-NG at commit
   `b93280e832f263dbef44e44cbe2936622a02f91a`, distributed under the MIT license (the text shipped in `Licenses/`).
-* **1.7.104 build only:** the DLL is built against the maintained fork https://github.com/alandtse/CommonLibSSE-NG at
-  commit `67b201b6fe45241ac5c1e4630ecf847523775b66`, licensed GPL-3.0-or-later with modding/linking exceptions. That
-  DLL and its C++ source are distributed under GPL-3.0-or-later; see `Licenses/AE1.7.104/NOTICE-1.7.104.md`. The
-  complete Corresponding Source is the file `DragonsreachBallistae-1.0.0-source-AE1.7.104-GPL.zip` on the mod page.
 * Open Animation Replacer by Ersh (API used for the guard animation set).
 
 Papyrus sources are included under `Source/Scripts`.
