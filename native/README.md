@@ -1,6 +1,6 @@
-# AstraSight 3.5.4 — API 4
+# AstraSight 3.6.3 (build v33.14) — API 4
 
-Target: Steam Skyrim SE 1.6.1170.0, SKSE 2.2.8 and matching Address Library. Runtime checks reject other game versions. SKSE 2.2.6 exposes the interfaces used here, but is untested with this DLL and below the supported minimum. Use the appropriate older Steam build from the official SKSE Nexus files page.
+Target: Steam Skyrim SE 1.6.1170.0, SKSE 2.2.8 and matching Address Library. Runtime checks reject other game versions. Declared minimum: SKSE 2.2.6. Two CMake options build experimental variants, never tested in game: `-DASTRA_AE17=ON` for Skyrim 1.7.104 (see BUILD_AE17.md) and `-DASTRA_SE1597=ON` for 1.5.97. This source is the one published in the tag `ae1.7.104-source`, where it is under GPL-3.0-or-later.
 
 Native code owns player sight, the Fire/Release/Reset cycle and projectile launch. Reference handles and loaded scene identity are validated each update; effects serialize against teardown. Projectile speed is normalized to ShotAmmo's projectile record. A successful projectile handle is required before ammunition cost is committed. No FOV setting changes.
 
@@ -28,9 +28,9 @@ cmake --build out --parallel 4
 ctest --test-dir out --output-on-failure
 ```
 
-CMake detects the compiler language by default. Only if its include-prefix detection fails, set ASTRA_SHOWINCLUDES_PREFIX to the exact compiler diagnostic prefix. Install out/AstraSight.dll into Data/SKSE/Plugins. For pure tests without Skyrim headers use -DASTRA_BUILD_PLUGIN=OFF. Nine targets cover 2,376 assertions.
+CMake detects the compiler language by default. Only if its include-prefix detection fails, set ASTRA_SHOWINCLUDES_PREFIX to the exact compiler diagnostic prefix. Install out/AstraSight.dll into Data/SKSE/Plugins. For pure tests without Skyrim headers use -DASTRA_BUILD_PLUGIN=OFF. Seventeen targets cover 2,653 assertions. AstraV23BindingTests is added only when the renamed Whiterun addon is present; `main` does not have it yet.
 
-Compile PSC files with the Skyrim Creation Kit Papyrus compiler and matching SKSE source imports. Binary PEX was disassembled after anonymizing compiler user/host fields; executable tables remain byte-identical. Changing PSC alone does not update installed PEX. The local build_native.py helper is machine-specific and excluded from the public source archive.
+Compile PSC files with the Skyrim Creation Kit Papyrus compiler and matching SKSE source imports. Binary PEX was disassembled after anonymizing compiler user/host fields; executable tables remain byte-identical. Changing PSC alone does not update installed PEX. The local build_native.py helper is machine-specific and excluded from the public source archive; the copy in `main` predates this source and still labels its report 3.5.4.
 
 ## Notices and limits
 
